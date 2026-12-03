@@ -1,0 +1,7 @@
+name = "cetep-cloudflare-preview"
+main = "cloudflare-public/_worker.js"
+compatibility_date = "2026-12-03"
+
+[vars]
+# Confirm this Render origin before deploying. Do not put passwords or API keys here.
+ORIGIN_URL = "https://cetep-platefome-1.onrender.com"
