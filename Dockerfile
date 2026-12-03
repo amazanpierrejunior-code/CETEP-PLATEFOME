@@ -15,7 +15,7 @@ RUN mkdir -p /app/public /app/data && \
       -name "*.html" -o -name "*.css" -o -name "*.js" -o \
       -name "*.png" -o -name "*.jpg" -o -name "*.jpeg" -o \
       -name "*.webp" -o -name "*.svg" -o -name "*.ico" \
-    \) -exec cp -n {} /app/public/ \;
+    \) ! -name "server.js" -exec cp -n {} /app/public/ \;
 
 ENV NODE_ENV=production
 ENV PORT=10000
