@@ -1,35 +1,66 @@
-// CETEP public-site edge router.
-// Static homepage assets are served by Cloudflare; application/API routes stay on Render.
-const ORIGIN = "https://cetep-platefome-1.onrender.com";
-const STATIC_EXT = /\.(?:html|css|js|mjs|json|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|pdf)$/i;
-
+/**
+ * CETEP Cloudflare Preview — safe reverse proxy.
+ * Keeps the existing CETEP Node/Express application and its database on Render.
+ * This Worker adds a Cloudflare edge entry point; it does NOT migrate the app/database.
+ */
 export default {
   async fetch(request, env) {
-    const incoming = new URL(request.url);
-    const path = incoming.pathname;
-
-    // The homepage and known static assets are served at Cloudflare's edge.
-    // Dynamic application routes, uploads and APIs are proxied to the existing Render app.
-    const isStatic = path === "/" || STATIC_EXT.test(path);
-    if (isStatic) {
-      const asset = await env.ASSETS.fetch(request);
-      if (asset.status !== 404) return asset;
+    const configuredOrigin = String(env.ORIGIN_URL || "").trim();
+    if (!configuredOrigin) {
+      return new Response("CETEP preview is not configured: ORIGIN_URL is missing.", {
+        status: 503,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      });
     }
 
-    const target = new URL(path + incoming.search, ORIGIN);
+    let origin;
+    try {
+      origin = new URL(configuredOrigin);
+    } catch {
+      return new Response("CETEP preview configuration error: ORIGIN_URL is invalid.", {
+        status: 503,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      });
+    }
+
+    if (origin.protocol !== "https:") {
+      return new Response("CETEP preview requires an HTTPS origin.", {
+        status: 503,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      });
+    }
+
+    const incoming = new URL(request.url);
+    const target = new URL(incoming.pathname + incoming.search, origin);
     const headers = new Headers(request.headers);
     headers.set("x-forwarded-host", incoming.host);
-    headers.set("x-forwarded-proto", incoming.protocol.slice(0, -1));
-    headers.delete("host");
+    headers.set("x-forwarded-proto", incoming.protocol.replace(":", ""));
+    headers.set("x-cetep-cloudflare-preview", "1");
 
-    const init = {
+    const upstreamRequest = new Request(target.toString(), {
       method: request.method,
       headers,
+      body: ["GET", "HEAD"].includes(request.method) ? undefined : request.body,
       redirect: "manual",
-    };
-    if (request.method !== "GET" && request.method !== "HEAD") {
-      init.body = request.body;
+    });
+
+    try {
+      const upstream = await fetch(upstreamRequest);
+      const responseHeaders = new Headers(upstream.headers);
+      responseHeaders.set("x-cetep-preview", "cloudflare-edge-proxy");
+      return new Response(upstream.body, {
+        status: upstream.status,
+        statusText: upstream.statusText,
+        headers: responseHeaders,
+      });
+    } catch {
+      return new Response("CETEP origin is temporarily unavailable. Please try again shortly.", {
+        status: 502,
+        headers: {
+          "content-type": "text/plain; charset=utf-8",
+          "cache-control": "no-store",
+        },
+      });
     }
-    return fetch(new Request(target.toString(), new Request(request, init)));
   },
 };
