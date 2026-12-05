@@ -62,7 +62,7 @@ const educationalThoughts=[
 ];
 function renderEducationalThought(){const day=Math.floor(Date.now()/86400000);const t=educationalThoughts[day%educationalThoughts.length];$('#educationalThought').textContent=t[0];$('#educationalSource').textContent=t[1];}
 renderEducationalThought();
-async function get(u){const r=await fetch(u);const j=await r.json();if(!r.ok)throw Error(j.error||'Erreur');return j}
+async function get(u){const r=await fetch(u,{headers:{'Accept':'application/json'}});const body=await r.text();let j;try{j=body?JSON.parse(body):null}catch(_){throw Error('Réponse non JSON du serveur ('+r.status+') pour '+u)}if(!r.ok)throw Error(j?.error||'Erreur HTTP '+r.status+' pour '+u);return j}
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function refreshPrice(){const p=programs.find(x=>String(x.id)===$('#programSelect').value);if(!p){$('#selectedPrice').textContent='Sélectionnez une formation / option pour voir les frais.';$('#showPayBefore').disabled=true;return}const entry=Number(p.price_htg||0),fee=Number(p.monthly_fee_htg||0),period=p.fee_period==='Trimestriel'?'trimestre':'mois';$('#selectedPrice').innerHTML='<b>'+esc(p.name)+'</b> — '+esc(p.duration||'')+'<br><strong>Frais d’entrée : $ '+entry.toLocaleString('fr-FR')+' HTG</strong><br><strong>Frais de cours : $ '+fee.toLocaleString('fr-FR')+' HTG / '+period+'</strong>'+(entry<=0?'<br><small>Les frais d’entrée doivent être confirmés par CETEP.</small>':'');$('#showPayBefore').disabled=!p}
 function renderPaymentMethods(){const opts=supportMethods.map(x=>'<option value="'+esc(x.name)+'">'+esc(x.name)+'</option>').join('');$('#paymentMethod').innerHTML='<option value="">Choisir une méthode</option>'+opts;$('#donationMethod').innerHTML='<option value="">Choisir une méthode</option>'+opts;$('#paymentMethod').addEventListener('change',renderSelectedPaymentMethod)}
@@ -70,7 +70,65 @@ function renderSelectedPaymentMethod(){const selected=$('#paymentMethod').value;
 function showPayment(){if(!currentStudentNo){$('#adMsg').className='error';$('#adMsg').textContent='Faites d’abord votre inscription. Le bouton de paiement sera disponible juste après.';return}const p=programs.find(x=>String(x.id)===$('#programSelect').value);const price=Number(p?.price_htg||0);$('#paymentStudent').innerHTML='<b>N° inscription :</b> '+esc(currentStudentNo)+'<br><b>Formation / option :</b> '+esc(p?.name||'')+'<br><b>Frais d’entrée à régler :</b> $ '+price.toLocaleString('fr-FR')+' HTG<br><b>Frais de cours :</b> $ '+Number(p?.monthly_fee_htg||0).toLocaleString('fr-FR')+' HTG / '+(p?.fee_period==='Trimestriel'?'trimestre':'mois')+' (à régler selon l’échéancier CETEP)';$('#paymentAmount').value=price>0?price:'';renderSelectedPaymentMethod();$('#paymentBox').classList.remove('hidden');$('#paymentBox').scrollIntoView({behavior:'smooth',block:'center'})}
 async function fileToDataUrl(file){return await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result);r.onerror=reject;r.readAsDataURL(file)})}
 function openPhoto(src,title){const m=$('#photoLightbox');if(!m)return;$('#photoLightboxImg').src=src;$('#photoLightboxTitle').textContent=title||'Photo CETEP';m.classList.remove('hidden');document.body.classList.add('photo-open')}function closePhoto(){const m=$('#photoLightbox');if(m)m.classList.add('hidden');document.body.classList.remove('photo-open')}document.addEventListener('keydown',e=>{if(e.key==='Escape')closePhoto()})
-async function load(){try{const [s,p,m,g]=await Promise.all([get('/api/public/settings'),get('/api/public/programs'),get('/api/public/support'),get('/api/public/gallery')]);programs=p;supportMethods=m;document.documentElement.style.setProperty('--primary',s.primary_color);document.documentElement.style.setProperty('--secondary',s.secondary_color);document.documentElement.style.setProperty('--accent',s.accent_color);$('#name').textContent=s.school_name;$('#full').textContent=s.school_full_name;$('#heroName').textContent=s.school_full_name;$('#slogan').textContent=s.slogan;$('#logo').innerHTML='<img src="'+esc(s.logo_url||'/logo-cetep.png')+'" alt="Logo CETEP">';$('#gallery').innerHTML=g.map(x=>`<div class="card"><img src="${esc(x.image_url)}?v=14.4.8" alt="${esc(x.title)}" onclick='openPhoto(${JSON.stringify(x.image_url+'?v=14.4.8')},${JSON.stringify(x.title)})' style="width:100%;height:240px;object-fit:cover;border-radius:12px;cursor:zoom-in"><h3>${esc(x.title)}</h3><p class="gallery-description">${esc(x.description)}</p></div>`).join('')||'<p>Aucune publication pour le moment.</p>';const grouped={};p.forEach(x=>{const g=(x.program_group||'Autres formations').trim();(grouped[g]??=[]).push(x)});$('#programs').innerHTML=Object.entries(grouped).map(([g,rows])=>'<section class="card"><h3>'+esc(g)+'</h3><div class="grid">'+rows.map(x=>'<div class="card program"><h4>'+esc(x.name)+'</h4><b>'+esc(x.duration||'')+'</b><p>'+esc(x.description||'')+'</p><strong>Frais d’entrée : $ '+Number(x.price_htg||0).toLocaleString('fr-FR')+' HTG</strong><br><strong>Frais de cours : $ '+Number(x.monthly_fee_htg||0).toLocaleString('fr-FR')+' HTG / '+(x.fee_period==='Trimestriel'?'trimestre':'mois')+'</strong></div>').join('')+'</div></section>').join('');$('#programSelect').innerHTML='<option value="">Choisir une formation / option</option>'+Object.entries(grouped).map(([g,rows])=>'<optgroup label="'+esc(g)+'">'+rows.map(x=>'<option value="'+x.id+'">'+esc(x.name)+' — $ '+Number(x.price_htg||0).toLocaleString('fr-FR')+' entrée / $ '+Number(x.monthly_fee_htg||0).toLocaleString('fr-FR')+' '+(x.fee_period==='Trimestriel'?'trimestre':'mois')+'</option>').join('')+'</optgroup>').join('');$('#support').innerHTML=m.map(x=>'<div class="card support"><h3>'+esc(x.name)+'</h3><b>'+esc((x.account_name||'')+' '+(x.account_value||''))+'</b><p>'+[x.bank_name&&('Banque: '+esc(x.bank_name)),x.bank_account&&('Compte: '+esc(x.bank_account)),x.routing&&('Routing: '+esc(x.routing)),x.instructions&&esc(x.instructions)].filter(Boolean).join('<br>')+'</p></div>').join('');renderPaymentMethods();refreshPrice()}catch(e){$('#adMsg').className='error';$('#adMsg').textContent=e.message}}
+async function load(){
+  // Charger chaque service indépendamment : une panne de galerie ou de soutien
+  // ne doit jamais empêcher l'affichage du catalogue des formations.
+  const showLoadError=(target,message)=>{const el=$(target);if(el)el.innerHTML='<p class="error">'+esc(message)+'</p>'};
+
+  try{
+    const rawPrograms=await get('/api/public/programs');
+    const list=Array.isArray(rawPrograms)?rawPrograms:
+      (Array.isArray(rawPrograms?.programs)?rawPrograms.programs:
+      (Array.isArray(rawPrograms?.data)?rawPrograms.data:[]));
+    programs=list.filter(x=>x && (x.active===undefined || x.active===1 || x.active===true || x.active==='1'));
+    const grouped={};
+    programs.forEach(x=>{const group=String(x.program_group||'Autres formations').trim()||'Autres formations';(grouped[group]??=[]).push(x)});
+    const groupEntries=Object.entries(grouped);
+    $('#programs').innerHTML=programs.length?groupEntries.map(([group,rows])=>
+      '<section class="card"><h3>'+esc(group)+'</h3><div class="grid">'+rows.map(x=>
+        '<div class="card program"><h4>'+esc(x.name||'Formation')+'</h4><b>'+esc(x.duration||'Durée à confirmer')+'</b><p>'+esc(x.description||'')+'</p><strong>Frais d’entrée : $ '+Number(x.price_htg||0).toLocaleString('fr-FR')+' HTG</strong><br><strong>Frais de cours : $ '+Number(x.monthly_fee_htg||0).toLocaleString('fr-FR')+' HTG / '+(x.fee_period==='Trimestriel'?'trimestre':'mois')+'</strong><p><button class="btn secondary choose-program" type="button" data-program-id="'+esc(x.id)+'">Choisir cette formation</button></p></div>'
+      ).join('')+'</div></section>').join(''):'<p>Aucune formation active n’est disponible pour le moment.</p>';
+    $('#programSelect').innerHTML='<option value="">Choisir une formation / option</option>'+groupEntries.map(([group,rows])=>
+      '<optgroup label="'+esc(group)+'">'+rows.map(x=>'<option value="'+esc(x.id)+'">'+esc(x.name||'Formation')+' — $ '+Number(x.price_htg||0).toLocaleString('fr-FR')+' entrée / $ '+Number(x.monthly_fee_htg||0).toLocaleString('fr-FR')+' '+(x.fee_period==='Trimestriel'?'trimestre':'mois')+'</option>').join('')+'</optgroup>'
+    ).join('');
+    $('#programs').querySelectorAll('.choose-program').forEach(button=>button.addEventListener('click',()=>{
+      $('#programSelect').value=button.dataset.programId;refreshPrice();$('#admission').scrollIntoView({behavior:'smooth',block:'center'});
+    }));
+    refreshPrice();
+  }catch(error){
+    programs=[];
+    $('#programs').innerHTML='<p class="error">Impossible de charger les formations. Veuillez réessayer plus tard.</p>';
+    $('#programSelect').innerHTML='<option value="">Formations temporairement indisponibles</option>';
+    $('#selectedPrice').textContent='Le catalogue des formations est temporairement indisponible.';
+    console.error('CETEP programs load:',error);
+  }
+
+  try{
+    const s=await get('/api/public/settings');
+    if(s && typeof s==='object'){
+      if(s.primary_color)document.documentElement.style.setProperty('--primary',s.primary_color);
+      if(s.secondary_color)document.documentElement.style.setProperty('--secondary',s.secondary_color);
+      if(s.accent_color)document.documentElement.style.setProperty('--accent',s.accent_color);
+      if(s.school_name)$('#name').textContent=s.school_name;
+      if(s.school_full_name){$('#full').textContent=s.school_full_name;$('#heroName').textContent=s.school_full_name}
+      if(s.slogan)$('#slogan').textContent=s.slogan;
+      $('#logo').innerHTML='<img src="'+esc(s.logo_url||'/logo-cetep.png')+'" alt="Logo CETEP">';
+    }
+  }catch(error){console.error('CETEP settings load:',error)}
+
+  try{
+    const rawSupport=await get('/api/public/support');
+    supportMethods=Array.isArray(rawSupport)?rawSupport:(Array.isArray(rawSupport?.support)?rawSupport.support:(Array.isArray(rawSupport?.data)?rawSupport.data:[]));
+    $('#support').innerHTML=supportMethods.map(x=>'<div class="card support"><h3>'+esc(x.name||'')+'</h3><b>'+esc((x.account_name||'')+' '+(x.account_value||''))+'</b><p>'+[x.bank_name&&('Banque: '+esc(x.bank_name)),x.bank_account&&('Compte: '+esc(x.bank_account)),x.routing&&('Routing: '+esc(x.routing)),x.instructions&&esc(x.instructions)].filter(Boolean).join('<br>')+'</p></div>').join('')||'<p>Les informations de soutien seront bientôt disponibles.</p>';
+    renderPaymentMethods();
+  }catch(error){supportMethods=[];showLoadError('#support','Les informations de soutien sont temporairement indisponibles.');console.error('CETEP support load:',error)}
+
+  try{
+    const rawGallery=await get('/api/public/gallery');
+    const gallery=Array.isArray(rawGallery)?rawGallery:(Array.isArray(rawGallery?.gallery)?rawGallery.gallery:(Array.isArray(rawGallery?.data)?rawGallery.data:[]));
+    $('#gallery').innerHTML=gallery.map(x=>`<div class="card"><img src="${esc(x.image_url)}?v=14.4.8" alt="${esc(x.title)}" onclick='openPhoto(${JSON.stringify(x.image_url+'?v=14.4.8')},${JSON.stringify(x.title)})' style="width:100%;height:240px;object-fit:cover;border-radius:12px;cursor:zoom-in"><h3>${esc(x.title)}</h3><p class="gallery-description">${esc(x.description)}</p></div>`).join('')||'<p>Aucune publication pour le moment.</p>';
+  }catch(error){showLoadError('#gallery','Les publications sont temporairement indisponibles.');console.error('CETEP gallery load:',error)}
+}
 $('#programSelect').onchange=refreshPrice;$('#showPayBefore').onclick=showPayment;$('#paymentMethod').onchange=showPayment;
 let identityBlocked=false;let identityTimer=null;function setAdmissionDisabled(v){identityBlocked=v;const f=$('#admission');if(!f)return;f.querySelectorAll('input,select,button').forEach(el=>{if(el.id==='publicNif'||el.id==='publicCin')return;el.disabled=v});$('#showPayBefore').disabled=v||!currentStudentNo}async function lookupIdentity(type,value){value=String(value||'').trim();if(!value)return;if(identityTimer)clearTimeout(identityTimer);identityTimer=setTimeout(()=>{identityBlocked=false;$('#identityStatus').className='payment-info';$('#identityStatus').textContent='🔐 CETEP vérifiera votre identité lors de l’envoi du formulaire. Si vous êtes déjà inscrit, vous pouvez demander une autre formation en saisissant les mêmes nom, téléphone et date de naissance que dans votre dossier. Une inscription répétée à la même formation sera refusée.';setAdmissionDisabled(false)},150)}$('#publicNif').addEventListener('blur',()=>lookupIdentity('nif',$('#publicNif').value));$('#publicCin').addEventListener('blur',()=>lookupIdentity('cin',$('#publicCin').value));
 $('#admission').onsubmit=async e=>{e.preventDefault();if(identityBlocked){$('#adMsg').className='error';$('#adMsg').textContent='Vous êtes déjà inscrit au CETEP avec ce NIF/CIN.';return}const b=Object.fromEntries(new FormData(e.target));try{b.documents=[];for(const input of document.querySelectorAll('.admission-doc')){for(const file of Array.from(input.files||[])){if(file.size>5*1024*1024)throw Error('Chaque document doit peser 5 Mo maximum.');b.documents.push({type:input.dataset.doctype,name:file.name,data:await fileToDataUrl(file)})}}if(b.documents.length>8)throw Error('Maximum 8 documents par dossier.');const r=await fetch('/api/admissions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});const j=await r.json();if(!r.ok)throw Error(j.error||'Erreur');currentStudentNo=j.student_no;$('#admissionDocsStatus').textContent=(j.documents_saved||0)+' document(s) reçu(s) et associé(s) au dossier.';$('#adMsg').className='success';$('#adMsg').innerHTML='<b>✅ Inscription enregistrée.</b><br>Votre code étudiant automatique : <strong>'+esc(j.student_no)+'</strong><br><small>Ce code est généré automatiquement par CETEP. Conservez-le pour votre espace étudiant et vos paiements.</small><br><br><a class="btn secondary" href="/login">🔐 Espace étudiant</a>';$('#showPayBefore').disabled=false;showPayment()}catch(err){$('#adMsg').className='error';$('#adMsg').textContent=err.message}};
