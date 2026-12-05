@@ -1,51 +1,75 @@
 /**
- * CETEP Cloudflare edge preview.
- * Static public files are served from Cloudflare Assets.
- * APIs and private/application routes remain on the existing Render app.
- * No database migration or data mutation is performed here.
+ * CETEP Cloudflare edge Worker.
+ * - Public homepage and public static images are served from Cloudflare Assets.
+ * - API, authentication, protected pages, uploads, and all writes stay on Render.
+ * - This file does not access or modify the CETEP database.
  */
-const DYNAMIC_PREFIXES = [
-  "/api/",
+const RENDER_ONLY_PREFIXES = [
+  "/api",
   "/login",
   "/admin",
+  "/administration",
   "/teacher",
+  "/professeur",
   "/student",
+  "/etudiant",
   "/secretary",
   "/secretariat",
   "/direction",
   "/informations",
   "/local",
   "/health",
-  "/certificat/",
+  "/certificat",
+  "/certificats",
+  "/certificat-modele-2026.png",
   "/download",
+  "/uploads",
+  "/documents",
+  "/files",
+  "/media",
+  "/storage",
 ];
 
-function isDynamicPath(pathname) {
-  return DYNAMIC_PREFIXES.some((prefix) =>
-    prefix.endsWith("/") ? pathname.startsWith(prefix) : pathname === prefix || pathname.startsWith(prefix + "/")
-  );
+function matchesPrefix(pathname, prefix) {
+  return pathname === prefix || pathname.startsWith(prefix + "/");
 }
 
-function safeOrigin(value) {
-  const url = new URL(String(value || ""));
-  if (url.protocol !== "https:") throw new Error("ORIGIN_URL must use HTTPS");
-  return url;
+function mustUseRender(request, pathname) {
+  const method = request.method.toUpperCase();
+  if (method !== "GET" && method !== "HEAD") return true;
+  return RENDER_ONLY_PREFIXES.some((prefix) => matchesPrefix(pathname, prefix));
+}
+
+function getRenderOrigin(value) {
+  const origin = new URL(String(value || ""));
+  if (origin.protocol !== "https:") throw new Error("ORIGIN_URL must use HTTPS");
+  if (origin.username || origin.password) throw new Error("Credentials are not allowed in ORIGIN_URL");
+  return origin;
+}
+
+function unavailable(status, message) {
+  return new Response(message, {
+    status,
+    headers: {
+      "content-type": "text/plain; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+    },
+  });
 }
 
 async function proxyToRender(request, env) {
   let origin;
   try {
-    origin = safeOrigin(env.ORIGIN_URL);
+    origin = getRenderOrigin(env.ORIGIN_URL);
   } catch {
-    return new Response("CETEP preview configuration error: ORIGIN_URL is missing or invalid.", {
-      status: 503,
-      headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
-    });
+    return unavailable(503, "CETEP preview configuration error: ORIGIN_URL is missing or invalid.");
   }
 
   const incoming = new URL(request.url);
   const target = new URL(incoming.pathname + incoming.search, origin);
   const headers = new Headers(request.headers);
+  headers.delete("host");
   headers.set("x-forwarded-host", incoming.host);
   headers.set("x-forwarded-proto", "https");
   headers.set("x-cetep-cloudflare-preview", "1");
@@ -54,44 +78,69 @@ async function proxyToRender(request, env) {
     const upstreamRequest = new Request(target.toString(), {
       method: request.method,
       headers,
-      body: ["GET", "HEAD"].includes(request.method) ? undefined : request.body,
+      body: ["GET", "HEAD"].includes(request.method.toUpperCase()) ? undefined : request.body,
       redirect: "manual",
     });
     const upstream = await fetch(upstreamRequest);
     const responseHeaders = new Headers(upstream.headers);
+    responseHeaders.set("cache-control", "no-store");
     responseHeaders.set("x-cetep-preview", "cloudflare-edge-proxy");
-    responseHeaders.set("cache-control", responseHeaders.get("cache-control") || "no-store");
+
+    // Keep same-origin redirects on the preview host instead of exposing Render's URL.
+    const location = responseHeaders.get("location");
+    if (location) {
+      try {
+        const redirectUrl = new URL(location, origin);
+        if (redirectUrl.origin === origin.origin) {
+          responseHeaders.set(
+            "location",
+            new URL(redirectUrl.pathname + redirectUrl.search + redirectUrl.hash, incoming.origin).toString()
+          );
+        }
+      } catch {
+        // Preserve non-URL Location headers exactly as returned by Render.
+      }
+    }
+
     return new Response(upstream.body, {
       status: upstream.status,
       statusText: upstream.statusText,
       headers: responseHeaders,
     });
   } catch {
-    return new Response("CETEP origin is temporarily unavailable. Please try again shortly.", {
-      status: 502,
-      headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
-    });
+    return unavailable(502, "CETEP origin is temporarily unavailable. Please try again shortly.");
   }
 }
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    const method = request.method.toUpperCase();
 
-    // Never cache or serve app mutations from static assets.
-    if (method !== "GET" && method !== "HEAD") return proxyToRender(request, env);
+    // APIs, login, private/application routes, and every non-read request go to Render.
+    if (mustUseRender(request, url.pathname)) return proxyToRender(request, env);
 
-    // Authentication, administration, application pages and APIs must use Render.
-    if (isDynamicPath(url.pathname)) return proxyToRender(request, env);
-
-    // Serve homepage, CSS, logo, local images and promotion assets from Cloudflare.
-    if (env.ASSETS) {
-      const assetResponse = await env.ASSETS.fetch(request);
-      if (assetResponse.status !== 404) return assetResponse;
+    // Only the explicitly packaged public assets are served from Cloudflare.
+    if (env.ASSETS && (request.method === "GET" || request.method === "HEAD")) {
+      try {
+        const asset = await env.ASSETS.fetch(request);
+        if (asset.status !== 404) {
+          const headers = new Headers(asset.headers);
+          if (url.pathname === "/" || url.pathname === "/index.html") {
+            headers.set("cache-control", "no-store");
+          }
+          headers.set("x-cetep-preview", "cloudflare-static-asset");
+          return new Response(asset.body, {
+            status: asset.status,
+            statusText: asset.statusText,
+            headers,
+          });
+        }
+      } catch {
+        // Fall back to Render if the static-asset binding is temporarily unavailable.
+      }
     }
 
-    // Unknown paths retain the existing Express routing behavior.
+    // Pages not packaged as public assets continue through the existing Express app.
     return proxyToRender(request, env);
   },
 };
