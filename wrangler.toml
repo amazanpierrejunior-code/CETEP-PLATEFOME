@@ -1,7 +1,13 @@
-name = "cetep-cloudflare-preview"
+name = "cetep-platefome"
 main = "cloudflare-public/_worker.js"
 compatibility_date = "2026-12-03"
 
+# Serve the public homepage and its static images from Cloudflare.
+# Keep API, login, and private application routes on the existing Render app.
+[assets]
+directory = "./cloudflare-public"
+binding = "ASSETS"
+run_worker_first = true
+
 [vars]
-# Confirm this Render origin before deploying. Do not put passwords or API keys here.
 ORIGIN_URL = "https://cetep-platefome-1.onrender.com"
