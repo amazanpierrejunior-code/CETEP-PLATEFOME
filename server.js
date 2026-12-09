@@ -2043,7 +2043,11 @@ async function restoreNeonSnapshot(snapshot){
     'teacher_publication_audit',
     // Added with administrator-controlled role permissions. Older Neon snapshots
     // do not contain this audit table; keep its locally initialized rows intact.
-    'role_permission_audit'
+    'role_permission_audit',
+    // Added with secure applicant-document intake; older Neon snapshots
+    // predate these tables, so retain the locally initialized empty tables.
+    'applicant_documents',
+    'applicant_document_audit'
   ];
 
   for (const name of backwardCompatibleTables) {
