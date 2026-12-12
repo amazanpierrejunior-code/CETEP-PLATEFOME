@@ -7,7 +7,7 @@ const CONFIGURED_SECRET=String(process.env.JWT_SECRET||'').trim();
 if(IS_PRODUCTION && (!CONFIGURED_SECRET || CONFIGURED_SECRET==='CHANGE_ME_IN_RENDER' || CONFIGURED_SECRET.length<32)){
   throw new Error('Configuration CETEP invalide: définissez JWT_SECRET avec une valeur aléatoire d’au moins 32 caractères dans l’environnement de production.');
 }
-app.use(express.json({limit:'60mb'}));app.use(express.urlencoded({extended:true,limit:'20mb'}));app.use(cookieParser());
+app.use(express.json({limit:'20mb'}));app.use(express.urlencoded({extended:true,limit:'20mb'}));app.use(cookieParser());
 // Neon snapshot persistence: every request that performs a tracked SQLite write
 // must wait for the remote snapshot to be committed before returning success.
 const {AsyncLocalStorage}=require('async_hooks');
@@ -151,19 +151,30 @@ CREATE TABLE IF NOT EXISTS academic_grades(
  FOREIGN KEY(program_id) REFERENCES programs(id) ON DELETE CASCADE,
  FOREIGN KEY(subject_id) REFERENCES academic_subjects(id) ON DELETE CASCADE,
  FOREIGN KEY(term_id) REFERENCES academic_terms(id) ON DELETE CASCADE
-);CREATE TABLE IF NOT EXISTS applicant_documents(
- id INTEGER PRIMARY KEY AUTOINCREMENT, student_id INTEGER NOT NULL, document_type TEXT NOT NULL,
- original_name TEXT NOT NULL, mime_type TEXT NOT NULL, file_size INTEGER NOT NULL,
- data_base64 TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'En attente', review_note TEXT,
- uploaded_at TEXT DEFAULT CURRENT_TIMESTAMP, reviewed_at TEXT, reviewed_by INTEGER, reviewed_by_email TEXT,
- FOREIGN KEY(student_id) REFERENCES students(id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_applicant_documents_student ON applicant_documents(student_id,id DESC);
-CREATE TABLE IF NOT EXISTS applicant_document_audit(
- id INTEGER PRIMARY KEY AUTOINCREMENT, document_id INTEGER NOT NULL, student_id INTEGER NOT NULL,
- actor_id INTEGER, actor_email TEXT, action TEXT NOT NULL, note TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 `);
+// Additive student dossier documents: separate from admissions and existing student records.
+db.exec(`CREATE TABLE IF NOT EXISTS student_dossier_documents(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ student_id INTEGER NOT NULL,
+ document_type TEXT NOT NULL,
+ original_name TEXT NOT NULL,
+ mime_type TEXT NOT NULL,
+ size_bytes INTEGER NOT NULL,
+ data_base64 TEXT NOT NULL,
+ note TEXT,
+ uploaded_by INTEGER,
+ uploaded_by_email TEXT,
+ created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+ FOREIGN KEY(student_id) REFERENCES students(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_student_dossier_documents_student ON student_dossier_documents(student_id,id DESC);
+CREATE TABLE IF NOT EXISTS student_dossier_document_audit(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, document_id INTEGER, student_id INTEGER NOT NULL,
+ action TEXT NOT NULL, document_type TEXT, original_name TEXT, actor_id INTEGER, actor_email TEXT,
+ created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);`);
+
 // Safe schema upgrades for existing CETEP databases.
 function ensureColumn(table,column,definition){
   const cols=db.prepare(`PRAGMA table_info(${table})`).all().map(x=>x.name);
@@ -820,7 +831,7 @@ db.exec(`CREATE TABLE IF NOT EXISTS role_permission_audit(
  created_at TEXT DEFAULT CURRENT_TIMESTAMP
 )`);
 const CETEP_PERMISSION_ROLES=['teacher','direction_general','direction_studies','secretary'];
-const CETEP_ACADEMIC_PERMISSIONS=['view_student_work','grade_student_work','view_academic_reports','view_all_student_work','manage_applicant_documents'];
+const CETEP_ACADEMIC_PERMISSIONS=['view_student_work','grade_student_work','view_academic_reports','view_all_student_work'];
 function cetepHasPermission(roleName, permission){
  return Number(db.prepare('SELECT allowed FROM role_permissions WHERE role=? AND permission=?').get(roleName,permission)?.allowed||0)===1;
 }
@@ -829,68 +840,6 @@ function requireCETEPPermission(permission){return (req,res,next)=>{
  if(!cetepHasPermission(req.user?.role,permission))return res.status(403).json({error:'Accès non autorisé. L’administrateur doit accorder cette permission.'});
  next();
 };}
-function parseApplicantDocuments(input){
- if(input==null)return [];
- if(!Array.isArray(input))throw new Error('Format des documents invalide.');
- if(input.length>8)throw new Error('Maximum 8 documents par demande.');
- const allowed=new Set(['image/jpeg','image/png','image/webp','application/pdf']);
- const out=[];let total=0;
- for(const item of input){
-  const type=String(item?.document_type||item?.type||'autre').trim().slice(0,40);
-  const name=String(item?.name||item?.original_name||'document').replace(/[\\/\\r\\n\\0]/g,'_').slice(0,180);
-  const mime=String(item?.mime_type||item?.type_mime||'').toLowerCase();
-  let raw=String(item?.data_base64||item?.data||item?.content||'');
-  raw=raw.replace(/^data:[^;]+;base64,/i,'').replace(/\\s/g,'');
-  if(!allowed.has(mime))throw new Error('Format refusé pour '+name+'. Utilisez JPG, PNG, WEBP ou PDF.');
-  if(!raw||!/^[A-Za-z0-9+/]*={0,2}$/.test(raw))throw new Error('Fichier invalide : '+name);
-  const size=Math.floor(raw.length*3/4)-(raw.endsWith('==')?2:raw.endsWith('=')?1:0);
-  if(size>5*1024*1024)throw new Error('Chaque document doit faire 5 Mo maximum : '+name);
-  total+=size;if(total>6*1024*1024)throw new Error('La taille totale des documents dépasse 6 Mo par demande. Envoyez les pièces essentielles ou réduisez leur taille.');
-  out.push({document_type:type,original_name:name,mime_type:mime,file_size:size,data_base64:raw});
- }
- return out;
-}
-app.get('/documents',auth,role('admin','secretary'),requireCETEPPermission('manage_applicant_documents'),(req,res)=>{
- res.set('Cache-Control','no-store');return res.sendFile(path.join(__dirname,'documents.html'));
-});
-app.get('/api/secretary/applicant-documents',auth,role('admin','secretary'),requireCETEPPermission('manage_applicant_documents'),(req,res)=>{
- const q=String(req.query.q||'').trim();
- const rows=db.prepare(`SELECT d.id,d.student_id,d.document_type,d.original_name,d.mime_type,d.file_size,d.status,d.review_note,d.uploaded_at,d.reviewed_at,d.reviewed_by_email,s.student_no,s.name student_name
- FROM applicant_documents d JOIN students s ON s.id=d.student_id
- WHERE (?='' OR s.name LIKE ? OR s.student_no LIKE ?) ORDER BY d.uploaded_at DESC,d.id DESC LIMIT 500`).all(q,'%'+q+'%','%'+q+'%');
- res.set('Cache-Control','no-store');res.json(rows);
-});
-app.get('/api/secretary/applicant-documents/:id/file',auth,role('admin','secretary'),requireCETEPPermission('manage_applicant_documents'),(req,res)=>{
- const d=db.prepare('SELECT * FROM applicant_documents WHERE id=?').get(Number(req.params.id));
- if(!d)return res.status(404).send('Document introuvable.');
- const bytes=Buffer.from(d.data_base64,'base64');
- res.set({'Content-Type':d.mime_type,'Content-Length':String(bytes.length),'Content-Disposition':`inline; filename="${String(d.original_name).replace(/["\\r\\n]/g,'_')}"`,'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'});
- res.send(bytes);
-});
-app.put('/api/secretary/applicant-documents/:id/review',auth,role('admin','secretary'),requireCETEPPermission('manage_applicant_documents'),(req,res)=>{
- const id=Number(req.params.id),status=String(req.body?.status||''),note=String(req.body?.note||'').trim().slice(0,1000);
- if(!['Validé','Refusé','En attente'].includes(status))return res.status(400).json({error:'Statut de vérification invalide.'});
- if(status==='Refusé'&&!note)return res.status(400).json({error:'Le motif du refus est obligatoire.'});
- const d=db.prepare('SELECT id,student_id FROM applicant_documents WHERE id=?').get(id);if(!d)return res.status(404).json({error:'Document introuvable.'});
- const tx=db.transaction(()=>{db.prepare('UPDATE applicant_documents SET status=?,review_note=?,reviewed_at=CURRENT_TIMESTAMP,reviewed_by=?,reviewed_by_email=? WHERE id=?').run(status,note,req.user.id,req.user.email,id);db.prepare('INSERT INTO applicant_document_audit(document_id,student_id,actor_id,actor_email,action,note) VALUES(?,?,?,?,?,?)').run(id,d.student_id,req.user.id,req.user.email,'REVIEW_'+status,note);});tx();
- res.json({ok:true,status});
-});
-app.post('/api/admin/students/:id/applicant-documents',auth,role('admin'),(req,res)=>{
- const studentId=Number(req.params.id);
- const student=db.prepare('SELECT id,student_no FROM students WHERE id=?').get(studentId);
- if(!student)return res.status(404).json({error:'Étudiant introuvable.'});
- let docs;
- try{docs=parseApplicantDocuments([req.body||{}]);}catch(error){return res.status(400).json({error:error.message});}
- if(docs.length!==1)return res.status(400).json({error:'Sélectionnez un document valide.'});
- const d=docs[0];
- const tx=db.transaction(()=>{
-  const result=db.prepare('INSERT INTO applicant_documents(student_id,document_type,original_name,mime_type,file_size,data_base64) VALUES(?,?,?,?,?,?)').run(studentId,d.document_type,d.original_name,d.mime_type,d.file_size,d.data_base64);
-  db.prepare('INSERT INTO applicant_document_audit(document_id,student_id,actor_id,actor_email,action,note) VALUES(?,?,?,?,?,?)').run(Number(result.lastInsertRowid),studentId,req.user.id,req.user.email,'ADMIN_UPLOAD','Ajout manuel par l’administration');
-  return Number(result.lastInsertRowid);
- });
- const documentId=tx();
- res.status(201).json({ok:true,id:documentId,student_no:student.student_no,message:'Document ajouté au dossier étudiant.'});
-});
 app.get('/api/admin/role-permissions',auth,role('admin'),(req,res)=>{
  const rows=db.prepare('SELECT role,permission,allowed,updated_by_email,updated_at FROM role_permissions WHERE role IN (?,?,?,?) ORDER BY role,permission').all(...CETEP_PERMISSION_ROLES);
  res.json({roles:CETEP_PERMISSION_ROLES,permissions:CETEP_ACADEMIC_PERMISSIONS,items:rows});
@@ -1340,7 +1289,6 @@ app.get('/api/public/student-lookup',(req,res)=>{res.set('Cache-Control','no-sto
 app.post('/api/admissions',async (req,res)=>{
  try{
   const b=req.body||{},nif=normalizeIdentity(b.nif),cin=normalizeIdentity(b.cin),programId=Number(b.program_id);
-  const applicantDocuments=parseApplicantDocuments(b.documents||[]);
   if(!b.name||!b.phone||!programId)return res.status(400).json({error:'Nom, téléphone et formation obligatoires'});
   if(!nif&&!cin)return res.status(400).json({error:'NIF ou CIN obligatoire pour l’inscription.'});
   const program=db.prepare('SELECT * FROM programs WHERE id=? AND active=1').get(programId);if(!program)return res.status(400).json({error:'Formation introuvable'});
@@ -1368,15 +1316,13 @@ app.post('/api/admissions',async (req,res)=>{
    db.prepare("INSERT INTO enrollments(student_id,program_id,status,access_enabled) VALUES(?,?,'En attente',0)").run(studentId,programId);
    let paymentId=null;
    if(b.payment_method&&Number(b.payment_amount)>0){const ref=b.payment_reference||('ENR-'+studentNo+'-'+programId+'-'+Date.now());const pr=db.prepare('INSERT INTO payments(student_id,program_id,amount_htg,method,status,reference,payment_message,payment_proof) VALUES(?,?,?,?,?,?,?,?)').run(studentId,programId,Number(b.payment_amount),String(b.payment_method),'En attente',ref,b.payment_message||null,b.payment_proof||null);paymentId=Number(pr.lastInsertRowid);}
-   const insertDoc=db.prepare('INSERT INTO applicant_documents(student_id,document_type,original_name,mime_type,file_size,data_base64) VALUES(?,?,?,?,?,?)');
-   for(const d of applicantDocuments)insertDoc.run(studentId,d.document_type,d.original_name,d.mime_type,d.file_size,d.data_base64);
-   return {studentId,studentNo,paymentId,isNew,documentsSaved:applicantDocuments.length};
+   return {studentId,studentNo,paymentId,isNew};
   });
   const out=tx();const saved=db.prepare('SELECT * FROM students WHERE id=?').get(out.studentId);
   const emailNotification=await sendCETEPNotification('Demande d’inscription CETEP — '+out.studentNo,`<h2>Demande d’inscription CETEP</h2><p><b>Code étudiant :</b> ${escapeHtml(out.studentNo)}</p><p><b>Nom :</b> ${escapeHtml(saved.name)}</p><p><b>Code de dossier :</b> ${escapeHtml(saved.student_no)}</p><p><b>Formation :</b> ${escapeHtml(program.name)}</p><p><b>Statut :</b> En attente</p>`);
   const roleEmailNotifications=await sendEnrollmentEmailNotifications(saved,program.name);
   const applicantEmail=await sendEnrollmentReceiptEmail(saved,program.name);
-  res.status(201).json({ok:true,student_no:out.studentNo,existing_student:!out.isNew,payment_id:out.paymentId,payment_status:out.paymentId?'En attente':null,amount_due:Number(program.price_htg||0),email_notification:emailNotification,role_email_notifications:roleEmailNotifications,applicant_email:applicantEmail,documents_saved:out.documentsSaved,message:out.isNew?'Inscription enregistrée.':'Nouvelle demande ajoutée au dossier étudiant existant.'});
+  res.status(201).json({ok:true,student_no:out.studentNo,existing_student:!out.isNew,payment_id:out.paymentId,payment_status:out.paymentId?'En attente':null,amount_due:Number(program.price_htg||0),email_notification:emailNotification,role_email_notifications:roleEmailNotifications,applicant_email:applicantEmail,message:out.isNew?'Inscription enregistrée.':'Nouvelle demande ajoutée au dossier étudiant existant.'});
  }catch(e){if(String(e.message).includes('UNIQUE constraint failed: students.nif'))return res.status(409).json({error:'Ce NIF est déjà enregistré dans CETEP.'});if(String(e.message).includes('UNIQUE constraint failed: students.cin'))return res.status(409).json({error:'Ce CIN est déjà enregistré dans CETEP.'});res.status(400).json({error:e.message});}
 });
 app.post('/api/public/enrollment-payment',async (req,res)=>{try{
@@ -1638,7 +1584,7 @@ app.post('/api/admin/local-sync',auth,role('admin'),(req,res)=>{
   }catch(e){res.status(400).json({error:e.message});}
 });
 
-app.get('/api/admin/backup',auth,role('admin'),(req,res)=>{const tables=['admins','secretariat_audit','student_policy','student_policy_acceptances','certificate_admin_audit','communication_audit','role_permissions','student_notifications','programs','students','teachers','program_teachers','enrollments','modules','lessons','teacher_publication_audit','lesson_progress','assignments','submissions','payments','support_methods','donations','settings','final_results','certificates','attendance','announcements','gallery','academic_terms','academic_subjects','academic_grades','applicant_documents','applicant_document_audit'];const out={version:APP_VERSION,created_at:new Date().toISOString(),tables:{}};for(const t of tables)out.tables[t]=db.prepare(`SELECT * FROM ${t}`).all();res.setHeader('Content-Type','application/json');res.setHeader('Content-Disposition','attachment; filename="cetep-backup-v15.6.4.json"');res.send(JSON.stringify(out,null,2));});
+app.get('/api/admin/backup',auth,role('admin'),(req,res)=>{const tables=['admins','secretariat_audit','student_policy','student_policy_acceptances','certificate_admin_audit','communication_audit','role_permissions','student_notifications','programs','students','teachers','program_teachers','enrollments','modules','lessons','teacher_publication_audit','lesson_progress','assignments','submissions','payments','support_methods','donations','settings','final_results','certificates','attendance','announcements','gallery','academic_terms','academic_subjects','academic_grades','student_dossier_documents','student_dossier_document_audit'];const out={version:APP_VERSION,created_at:new Date().toISOString(),tables:{}};for(const t of tables)out.tables[t]=db.prepare(`SELECT * FROM ${t}`).all();res.setHeader('Content-Type','application/json');res.setHeader('Content-Disposition','attachment; filename="cetep-backup-v15.6.4.json"');res.send(JSON.stringify(out,null,2));});
 app.post('/api/admin/restore',auth,role('admin'),(req,res)=>{try{const data=req.body;if(!data?.tables)throw new Error('Fichier de sauvegarde invalide');const tables=['programs','students','teachers','program_teachers','enrollments','modules','lessons','teacher_publication_audit','lesson_progress','assignments','submissions','payments','support_methods','donations','settings','final_results','certificates','attendance','announcements','gallery','academic_terms','academic_subjects','academic_grades'];const tx=db.transaction(()=>{db.pragma('foreign_keys=OFF');for(const t of tables)db.prepare(`DELETE FROM ${t}`).run();for(const t of tables){const rows=data.tables[t]||[];for(const sourceRow of rows){const row={...sourceRow};if(t==='lessons'&&!Object.prototype.hasOwnProperty.call(row,'publication_status')&&row.created_by_role==='teacher')row.publication_status='En attente';const cols=Object.keys(row);const sql=`INSERT INTO ${t}(${cols.join(',')}) VALUES(${cols.map(()=>'?').join(',')})`;db.prepare(sql).run(...cols.map(c=>row[c]));}}db.pragma('foreign_keys=ON');});tx();db.prepare("UPDATE payments SET program_id=(SELECT program_id FROM students WHERE students.id=payments.student_id) WHERE program_id IS NULL").run();db.prepare("INSERT OR IGNORE INTO enrollments(student_id,program_id,status,access_enabled) SELECT id,program_id,CASE WHEN status='Actif' THEN 'Actif' ELSE COALESCE(status,'En attente') END,CASE WHEN access_enabled=1 THEN 1 ELSE 0 END FROM students WHERE program_id IS NOT NULL").run();res.json({ok:true,message:'Sauvegarde restaurée.'});}catch(e){res.status(400).json({error:e.message});}});
 
 // Certificates & academic results
@@ -1655,6 +1601,58 @@ app.put('/api/admin/academic/subjects/:id',auth,role('admin'),(req,res)=>{const 
 app.get('/api/admin/academic/grades',auth,role('admin'),(req,res)=>{const pid=Number(req.query.program_id),tid=Number(req.query.term_id),sid=Number(req.query.student_id||0);if(!pid||!tid)return res.status(400).json({error:'Formation et trimestre obligatoires.'});res.json(db.prepare(`SELECT g.*,s.student_no,s.name student_name,sub.subject_name,sub.subject_code,sub.coefficient,t.term_name,t.academic_year FROM academic_grades g JOIN students s ON s.id=g.student_id JOIN academic_subjects sub ON sub.id=g.subject_id JOIN academic_terms t ON t.id=g.term_id WHERE g.program_id=? AND g.term_id=? AND (?=0 OR g.student_id=?) ORDER BY s.name,sub.subject_name`).all(pid,tid,sid,sid));});
 app.post('/api/admin/academic/grades',auth,role('admin'),(req,res)=>{const b=req.body||{},student=Number(b.student_id),pid=Number(b.program_id),sub=Number(b.subject_id),term=Number(b.term_id),intra=Number(b.intra_score),final=Number(b.final_score);if(!student||!pid||!sub||!term||![intra,final].every(Number.isFinite)||intra<0||intra>100||final<0||final>100)return res.status(400).json({error:'Vérifiez étudiant, formation, matière, trimestre et notes entre 0 et 100.'});if(!db.prepare('SELECT 1 FROM enrollments WHERE student_id=? AND program_id=?').get(student,pid)||!db.prepare('SELECT 1 FROM academic_subjects WHERE id=? AND program_id=?').get(sub,pid)||!db.prepare('SELECT 1 FROM academic_terms WHERE id=? AND program_id=?').get(term,pid))return res.status(400).json({error:'L’étudiant, la matière et le trimestre doivent appartenir à cette formation.'});const weighted=Number((intra*.30+final*.70).toFixed(2));db.prepare(`INSERT INTO academic_grades(student_id,program_id,subject_id,term_id,intra_score,final_score,weighted_score,observation) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(student_id,subject_id,term_id) DO UPDATE SET intra_score=excluded.intra_score,final_score=excluded.final_score,weighted_score=excluded.weighted_score,observation=excluded.observation,updated_at=CURRENT_TIMESTAMP`).run(student,pid,sub,term,intra,final,weighted,String(b.observation||''));const termRow=db.prepare('SELECT academic_year FROM academic_terms WHERE id=?').get(term);const termCount=db.prepare('SELECT COUNT(*) c FROM academic_terms WHERE program_id=? AND academic_year=?').get(pid,termRow.academic_year).c;const subjectCount=db.prepare('SELECT COUNT(*) c FROM academic_subjects WHERE program_id=? AND active=1').get(pid).c;const gradeCount=db.prepare(`SELECT COUNT(*) c FROM academic_grades g JOIN academic_terms t ON t.id=g.term_id WHERE g.student_id=? AND g.program_id=? AND t.academic_year=?`).get(student,pid,termRow.academic_year).c;let certificate=null,annualAverage=null;if(termCount>0&&subjectCount>0&&gradeCount>=termCount*subjectCount){const totals=db.prepare(`SELECT COALESCE(SUM(g.weighted_score*sub.coefficient),0) total,COALESCE(SUM(sub.coefficient),0) coeff FROM academic_grades g JOIN academic_subjects sub ON sub.id=g.subject_id JOIN academic_terms t ON t.id=g.term_id WHERE g.student_id=? AND g.program_id=? AND t.academic_year=?`).get(student,pid,termRow.academic_year);annualAverage=totals.coeff?Number((totals.total/totals.coeff).toFixed(2)):0;const status=annualAverage>=70?'Réussi':'Échoué';db.prepare(`INSERT INTO final_results(student_id,program_id,score,pass_mark,status,notes) VALUES(?,?,?,70,?,'Moyenne annuelle calculée à partir des notes par trimestre (30 % intra, 70 % final).') ON CONFLICT(student_id,program_id) DO UPDATE SET score=excluded.score,pass_mark=70,status=excluded.status,notes=excluded.notes,evaluated_at=CURRENT_TIMESTAMP`).run(student,pid,annualAverage,status);certificate=tryAutoIssueCertificate(student,pid);}res.json({ok:true,weighted_score:weighted,status:weighted>=70?'Réussi':'À reprendre',annual_average:annualAverage,certificate});});
 app.get('/api/admin/academic/monthly/:studentId/:programId',auth,role('admin'),(req,res)=>{const sid=Number(req.params.studentId),pid=Number(req.params.programId),en=db.prepare('SELECT e.start_date,e.enrolled_at,p.monthly_fee_htg,p.name program_name,s.name student_name,s.student_no FROM enrollments e JOIN programs p ON p.id=e.program_id JOIN students s ON s.id=e.student_id WHERE e.student_id=? AND e.program_id=?').get(sid,pid);if(!en)return res.status(404).json({error:'Inscription introuvable'});const start=String(en.start_date||en.enrolled_at||new Date().toISOString()).slice(0,7),end=String(req.query.until||new Date().toISOString().slice(0,7));const fee=Number(en.monthly_fee_htg||0),rows=[];let [y,m]=start.split('-').map(Number),[ey,em]=end.split('-').map(Number),guard=0;while((y<ey||(y===ey&&m<=em))&&guard++<60){const month=`${y}-${String(m).padStart(2,'0')}`;const paid=Number(db.prepare("SELECT COALESCE(SUM(amount_htg),0) v FROM payments WHERE student_id=? AND program_id=? AND billing_month=? AND status='Confirmé'").get(sid,pid,month).v||0);rows.push({month,fee,paid,balance:Math.max(0,fee-paid),status:paid>=fee&&fee>0?'Peye':paid>0?'An pati':fee>0?'Anreta':'Frè pa fikse'});if(++m>12){m=1;y++}}res.json({student_name:en.student_name,student_no:en.student_no,program_name:en.program_name,monthly_fee_htg:fee,rows,total_due:rows.reduce((a,x)=>a+x.fee,0),total_paid:rows.reduce((a,x)=>a+x.paid,0),balance:rows.reduce((a,x)=>a+x.balance,0)});});
+// Administrator-only manual documents for an existing student dossier.
+const DOSSIER_DOCUMENT_TYPES=['identite','nif','cin','acte_naissance','photo','diplome','certificat','autre'];
+const DOSSIER_DOCUMENT_MAX_BYTES=5*1024*1024;
+function detectDossierDocumentMime(buffer){
+ if(buffer.length>=5&&buffer.subarray(0,5).toString()==='%PDF-')return 'application/pdf';
+ if(buffer.length>=3&&buffer[0]===0xff&&buffer[1]===0xd8&&buffer[2]===0xff)return 'image/jpeg';
+ if(buffer.length>=8&&buffer.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])))return 'image/png';
+ if(buffer.length>=12&&buffer.subarray(0,4).toString()==='RIFF'&&buffer.subarray(8,12).toString()==='WEBP')return 'image/webp';
+ return null;
+}
+app.get('/api/admin/students/:id/dossier-documents',auth,role('admin'),(req,res)=>{
+ const sid=Number(req.params.id);
+ if(!db.prepare('SELECT id FROM students WHERE id=?').get(sid))return res.status(404).json({error:'Étudiant introuvable.'});
+ const documents=db.prepare('SELECT id,student_id,document_type,original_name,mime_type,size_bytes,note,uploaded_by_email,created_at FROM student_dossier_documents WHERE student_id=? ORDER BY id DESC').all(sid);
+ res.set('Cache-Control','no-store').json({documents});
+});
+app.post('/api/admin/students/:id/dossier-documents',auth,role('admin'),(req,res)=>{
+ try{
+  const sid=Number(req.params.id),b=req.body||{};
+  if(!db.prepare('SELECT id FROM students WHERE id=?').get(sid))return res.status(404).json({error:'Étudiant introuvable.'});
+  const type=String(b.document_type||'').trim(),name=String(b.original_name||'document').replace(/[\\/\\\0-\\x1f]/g,'_').slice(0,180),data=String(b.data_url||'');
+  if(!DOSSIER_DOCUMENT_TYPES.includes(type))return res.status(400).json({error:'Catégorie de document invalide.'});
+  const match=data.match(/^data:(application\/pdf|image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/);
+  if(!match)return res.status(400).json({error:'Format invalide. Utilisez PDF, JPG, PNG ou WEBP.'});
+  const buffer=Buffer.from(match[2],'base64');
+  if(!buffer.length||buffer.length>DOSSIER_DOCUMENT_MAX_BYTES)return res.status(400).json({error:'Chaque document doit peser 5 Mo maximum.'});
+  const detected=detectDossierDocumentMime(buffer);
+  if(!detected||detected!==match[1])return res.status(400).json({error:'Le contenu du fichier ne correspond pas à son format déclaré.'});
+  const tx=db.transaction(()=>{
+   const r=db.prepare(`INSERT INTO student_dossier_documents(student_id,document_type,original_name,mime_type,size_bytes,data_base64,note,uploaded_by,uploaded_by_email) VALUES(?,?,?,?,?,?,?,?,?)`).run(sid,type,name,detected,buffer.length,buffer.toString('base64'),String(b.note||'').trim().slice(0,500)||null,req.user.id,req.user.email);
+   db.prepare(`INSERT INTO student_dossier_document_audit(document_id,student_id,action,document_type,original_name,actor_id,actor_email) VALUES(?,?,'UPLOAD',?,?,?,?)`).run(Number(r.lastInsertRowid),sid,type,name,req.user.id,req.user.email);
+   return Number(r.lastInsertRowid);
+  });
+  const id=tx();res.status(201).json({ok:true,id,message:'Document ajouté au dossier étudiant.'});
+ }catch(error){console.error('[CETEP DOSSIER DOCUMENT UPLOAD]',error.message);res.status(400).json({error:'Impossible d’enregistrer ce document.'});}
+});
+app.get('/api/admin/students/:studentId/dossier-documents/:documentId/file',auth,role('admin'),(req,res)=>{
+ const sid=Number(req.params.studentId),did=Number(req.params.documentId);
+ const d=db.prepare('SELECT * FROM student_dossier_documents WHERE id=? AND student_id=?').get(did,sid);
+ if(!d)return res.status(404).json({error:'Document introuvable.'});
+ const safeName=d.original_name.replace(/[\\"\\r\\n]/g,'_');
+ res.set({'Content-Type':d.mime_type,'Content-Length':String(d.size_bytes),'Content-Disposition':`inline; filename="${safeName}"`,'X-Content-Type-Options':'nosniff','Cache-Control':'private, no-store'});
+ res.send(Buffer.from(d.data_base64,'base64'));
+});
+app.delete('/api/admin/students/:studentId/dossier-documents/:documentId',auth,role('admin'),(req,res)=>{
+ const sid=Number(req.params.studentId),did=Number(req.params.documentId);
+ const d=db.prepare('SELECT id,document_type,original_name FROM student_dossier_documents WHERE id=? AND student_id=?').get(did,sid);
+ if(!d)return res.status(404).json({error:'Document introuvable.'});
+ const tx=db.transaction(()=>{db.prepare('DELETE FROM student_dossier_documents WHERE id=? AND student_id=?').run(did,sid);db.prepare(`INSERT INTO student_dossier_document_audit(document_id,student_id,action,document_type,original_name,actor_id,actor_email) VALUES(?,?,'DELETE',?,?,?,?)`).run(did,sid,d.document_type,d.original_name,req.user.id,req.user.email);});
+ tx();res.json({ok:true,message:'Document supprimé du dossier.'});
+});
+
 app.get('/api/admin/students/:id/dossier',auth,role('admin'),(req,res)=>{const sid=Number(req.params.id),student=db.prepare('SELECT * FROM students WHERE id=?').get(sid);if(!student)return res.status(404).json({error:'Étudiant introuvable'});const enrollments=db.prepare(`SELECT e.*,p.name program_name,p.price_htg,p.monthly_fee_htg,COALESCE((SELECT SUM(amount_htg) FROM payments WHERE student_id=e.student_id AND program_id=e.program_id AND status='Confirmé' AND (payment_category IS NULL OR payment_category IN ('Mensualité','Trimestriel'))),0) paid FROM enrollments e JOIN programs p ON p.id=e.program_id WHERE e.student_id=? AND lower(trim(p.name))<>lower(trim('Anglais, Espagnol')) ORDER BY e.enrolled_at`).all(sid);const payments=db.prepare(`SELECT pay.*,p.name program_name FROM payments pay LEFT JOIN programs p ON p.id=pay.program_id WHERE pay.student_id=? ORDER BY pay.created_at DESC`).all(sid);const grades=db.prepare(`SELECT g.*,p.name program_name,sub.subject_name,sub.coefficient,t.term_name,t.academic_year,t.term_no FROM academic_grades g JOIN programs p ON p.id=g.program_id JOIN academic_subjects sub ON sub.id=g.subject_id JOIN academic_terms t ON t.id=g.term_id WHERE g.student_id=? ORDER BY p.name,t.academic_year,t.term_no,sub.subject_name`).all(sid);res.json({student,enrollments,payments,grades});});
 app.get('/api/admin/academic/transcript/:studentId/:programId',auth,role('admin'),(req,res)=>{const sid=Number(req.params.studentId),pid=Number(req.params.programId),year=String(req.query.year||'');const student=db.prepare('SELECT s.*,p.name program_name FROM students s JOIN enrollments e ON e.student_id=s.id AND e.program_id=? JOIN programs p ON p.id=e.program_id WHERE s.id=?').get(pid,sid);if(!student)return res.status(404).json({error:'Dossier étudiant introuvable.'});const terms=db.prepare(`SELECT * FROM academic_terms WHERE program_id=? AND (?='' OR academic_year=?) ORDER BY academic_year,term_no`).all(pid,year,year);const grades=db.prepare(`SELECT g.*,sub.subject_name,sub.coefficient,t.term_name,t.term_no,t.academic_year FROM academic_grades g JOIN academic_subjects sub ON sub.id=g.subject_id JOIN academic_terms t ON t.id=g.term_id WHERE g.student_id=? AND g.program_id=? AND (?='' OR t.academic_year=?) ORDER BY t.academic_year,t.term_no,sub.subject_name`).all(sid,pid,year,year);const grouped=terms.map(term=>{const list=grades.filter(g=>g.term_id===term.id);const total=list.reduce((a,g)=>a+g.weighted_score*g.coefficient,0),coef=list.reduce((a,g)=>a+g.coefficient,0);return {...term,grades:list,average:coef?Number((total/coef).toFixed(2)):null,status:coef?(total/coef>=70?'Réussi':'À reprendre'):'En attente'};});const total=grades.reduce((a,g)=>a+g.weighted_score*Number(g.coefficient||1),0),coefs=grades.reduce((a,g)=>a+Number(g.coefficient||1),0);res.json({student,terms:grouped,year_average:coefs?Number((total/coefs).toFixed(2)):null,year_status:coefs?(total/coefs>=70?'Réussi':'À reprendre'):'En attente'});});
 app.get('/api/admin/academic/transcript/:studentId/:programId/pdf',auth,role('admin'),(req,res)=>{try{const sid=Number(req.params.studentId),pid=Number(req.params.programId),year=String(req.query.year||'');const student=db.prepare('SELECT s.*,p.name program_name FROM students s JOIN enrollments e ON e.student_id=s.id AND e.program_id=? JOIN programs p ON p.id=e.program_id WHERE s.id=?').get(pid,sid);if(!student)return res.status(404).send('Dossier étudiant introuvable');const terms=db.prepare("SELECT * FROM academic_terms WHERE program_id=? AND (?='' OR academic_year=?) ORDER BY academic_year,term_no").all(pid,year,year);const grades=db.prepare("SELECT g.*,sub.subject_name,sub.coefficient,t.term_name,t.term_no,t.academic_year FROM academic_grades g JOIN academic_subjects sub ON sub.id=g.subject_id JOIN academic_terms t ON t.id=g.term_id WHERE g.student_id=? AND g.program_id=? AND (?='' OR t.academic_year=?) ORDER BY t.academic_year,t.term_no,sub.subject_name").all(sid,pid,year,year);const grouped=terms.map(term=>{const list=grades.filter(g=>g.term_id===term.id),sum=list.reduce((a,g)=>a+g.weighted_score*Number(g.coefficient||1),0),coef=list.reduce((a,g)=>a+Number(g.coefficient||1),0);return {...term,grades:list,average:coef?Number((sum/coef).toFixed(2)):null,status:coef?(sum/coef>=70?'Réussi':'À reprendre'):'En attente'}});const sum=grades.reduce((a,g)=>a+g.weighted_score*Number(g.coefficient||1),0),coef=grades.reduce((a,g)=>a+Number(g.coefficient||1),0),average=coef?Number((sum/coef).toFixed(2)):null;const doc=new PDFDocument({size:'A4',margin:42,info:{Title:'Relevé de notes CETEP',Author:'CETEP'}});res.setHeader('Content-Type','application/pdf');res.setHeader('Content-Disposition',`attachment; filename="releve-notes-${student.student_no}.pdf"`);doc.pipe(res);doc.fontSize(17).text('CENTRE D’ENCADREMENT TECHNIQUE ET PROFESSIONNEL',{align:'center'});doc.moveDown(.3).fontSize(15).text('RELEVÉ DE NOTES',{align:'center'});doc.moveDown().fontSize(10).text(`Étudiant : ${student.name} (${student.student_no})`);doc.text(`Formation : ${student.program_name}`);doc.text(`Année académique : ${year||'Toutes les années'}`);doc.moveDown();for(const term of grouped){if(doc.y>690)doc.addPage();doc.fontSize(12).text(`${term.term_name} — ${term.academic_year}`);doc.moveDown(.3);doc.fontSize(9).text('Matière | Intra /100 (30 %) | Final /100 (70 %) | Moyenne /100');doc.moveDown(.2);for(const g of term.grades){if(doc.y>735)doc.addPage();doc.text(`${g.subject_name} | ${Number(g.intra_score).toFixed(2)} | ${Number(g.final_score).toFixed(2)} | ${Number(g.weighted_score).toFixed(2)}`)}doc.moveDown(.3).fontSize(10).text(`Moyenne du trimestre : ${term.average??'—'} /100     Décision : ${term.status}`);doc.moveDown()}if(doc.y>680)doc.addPage();doc.fontSize(12).text(`MOYENNE GÉNÉRALE : ${average??'—'} /100`);doc.text(`DÉCISION : ${average===null?'En attente':average>=70?'Réussi':'À reprendre'}`);doc.moveDown(2).fontSize(9).text('Directeur Général : Agronome Livenson Fleuriot');doc.text('Directeur des Études : Wilio Joseph');doc.end()}catch(e){if(!res.headersSent)res.status(400).send(e.message)}});
@@ -2041,9 +2039,7 @@ async function restoreNeonSnapshot(snapshot){
     'teacher_publication_audit',
     // Added with administrator-controlled role permissions. Older Neon snapshots
     // do not contain this audit table; keep its locally initialized rows intact.
-    'role_permission_audit',
-    'applicant_documents',
-    'applicant_document_audit'
+    'role_permission_audit'
   ];
 
   for (const name of backwardCompatibleTables) {
