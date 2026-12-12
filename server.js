@@ -875,6 +875,22 @@ app.put('/api/secretary/applicant-documents/:id/review',auth,role('admin','secre
  const tx=db.transaction(()=>{db.prepare('UPDATE applicant_documents SET status=?,review_note=?,reviewed_at=CURRENT_TIMESTAMP,reviewed_by=?,reviewed_by_email=? WHERE id=?').run(status,note,req.user.id,req.user.email,id);db.prepare('INSERT INTO applicant_document_audit(document_id,student_id,actor_id,actor_email,action,note) VALUES(?,?,?,?,?,?)').run(id,d.student_id,req.user.id,req.user.email,'REVIEW_'+status,note);});tx();
  res.json({ok:true,status});
 });
+app.post('/api/admin/students/:id/applicant-documents',auth,role('admin'),(req,res)=>{
+ const studentId=Number(req.params.id);
+ const student=db.prepare('SELECT id,student_no FROM students WHERE id=?').get(studentId);
+ if(!student)return res.status(404).json({error:'Étudiant introuvable.'});
+ let docs;
+ try{docs=parseApplicantDocuments([req.body||{}]);}catch(error){return res.status(400).json({error:error.message});}
+ if(docs.length!==1)return res.status(400).json({error:'Sélectionnez un document valide.'});
+ const d=docs[0];
+ const tx=db.transaction(()=>{
+  const result=db.prepare('INSERT INTO applicant_documents(student_id,document_type,original_name,mime_type,file_size,data_base64) VALUES(?,?,?,?,?,?)').run(studentId,d.document_type,d.original_name,d.mime_type,d.file_size,d.data_base64);
+  db.prepare('INSERT INTO applicant_document_audit(document_id,student_id,actor_id,actor_email,action,note) VALUES(?,?,?,?,?,?)').run(Number(result.lastInsertRowid),studentId,req.user.id,req.user.email,'ADMIN_UPLOAD','Ajout manuel par l’administration');
+  return Number(result.lastInsertRowid);
+ });
+ const documentId=tx();
+ res.status(201).json({ok:true,id:documentId,student_no:student.student_no,message:'Document ajouté au dossier étudiant.'});
+});
 app.get('/api/admin/role-permissions',auth,role('admin'),(req,res)=>{
  const rows=db.prepare('SELECT role,permission,allowed,updated_by_email,updated_at FROM role_permissions WHERE role IN (?,?,?,?) ORDER BY role,permission').all(...CETEP_PERMISSION_ROLES);
  res.json({roles:CETEP_PERMISSION_ROLES,permissions:CETEP_ACADEMIC_PERMISSIONS,items:rows});
